@@ -11,6 +11,7 @@ const SessionLimiter = require('./sessionLimiter');
 const TranslationClient = require('./translationClient');
 const TranslationPipeline = require('./translationPipeline');
 const { extractBearerToken, createTokenVerifier } = require('./auth');
+const { once, resolveTargetLanguage, AudioRateLimiter } = require('./connectionGuards');
 const config = require('./config');
 
 // On Cloud Run this picks up the attached service account automatically via
@@ -40,10 +41,16 @@ const httpServer = http.createServer((req, res) => {
 // shorthand) so an unauthenticated or rate-limited client is rejected
 // during the HTTP upgrade itself — before a WebSocket, let alone a Speech
 // session, is ever created for it.
-const wss = new WebSocketServer({ noServer: true });
+// maxPayload caps a single inbound message (the ws default is 100 MB):
+// audio arrives in ~16 KB chunks, so 64 KB is generous headroom while
+// keeping one message from ballooning memory. ws closes the connection
+// with 1009 if a client exceeds it.
+const wss = new WebSocketServer({ noServer: true, maxPayload: config.wsMaxPayloadBytes });
 
 function rejectUpgrade(socket, statusCode, statusText) {
-  socket.write(`HTTP/1.1 ${statusCode} ${statusText}\r\n\r\n`);
+  try {
+    socket.write(`HTTP/1.1 ${statusCode} ${statusText}\r\n\r\n`);
+  } catch (_ignored) { /* client already gone */ }
   socket.destroy();
 }
 
@@ -57,7 +64,14 @@ httpServer.on('upgrade', async (req, socket, head) => {
   // Lets the client pick a translation target other than the default (e.g.
   // once the Android UI grows a language picker) without any backend
   // change — ?targetLanguage=en alongside the existing /stream URL.
-  const targetLanguage = searchParams.get('targetLanguage') || config.defaultTargetLanguage;
+  // Validated against a strict language-code pattern: the raw value would
+  // otherwise flow into the Translation API and the logs unchecked.
+  const requestedTargetLanguage = searchParams.get('targetLanguage');
+  const targetLanguage = resolveTargetLanguage(requestedTargetLanguage, config.defaultTargetLanguage);
+  if (requestedTargetLanguage && requestedTargetLanguage !== targetLanguage) {
+    // Log only the length, never the raw value (log injection).
+    console.warn(`ignoring invalid targetLanguage param (length=${requestedTargetLanguage.length}); using ${targetLanguage}`);
+  }
 
   const token = extractBearerToken(req.headers['authorization']);
   if (!token) {
@@ -81,11 +95,28 @@ httpServer.on('upgrade', async (req, socket, head) => {
     return;
   }
 
-  wss.handleUpgrade(req, socket, head, (ws) => {
-    ws.uid = uid;
-    ws.targetLanguage = targetLanguage;
-    wss.emit('connection', ws, req);
-  });
+  // The slot is acquired before the upgrade completes, so it must be
+  // handed back if the client vanishes mid-upgrade (or the upgrade throws)
+  // and the callback below never runs — otherwise the uid's only session
+  // slot leaks and every later connection is rejected as a duplicate.
+  let upgraded = false;
+  const releaseIfNotUpgraded = () => {
+    if (!upgraded) sessionLimiter.release(uid, Date.now());
+  };
+  socket.once('close', releaseIfNotUpgraded);
+  try {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      upgraded = true;
+      socket.removeListener('close', releaseIfNotUpgraded);
+      ws.uid = uid;
+      ws.targetLanguage = targetLanguage;
+      wss.emit('connection', ws, req);
+    });
+  } catch (err) {
+    console.error('websocket upgrade failed:', err.message || err);
+    releaseIfNotUpgraded();
+    socket.destroy();
+  }
 });
 
 wss.on('connection', (ws) => {
@@ -102,6 +133,7 @@ wss.on('connection', (ws) => {
     restartMs: config.streamRestartMs,
     endpointingSensitivity: config.speechEndpointingSensitivity,
     speechEndTimeoutSeconds: config.speechEndTimeoutSeconds,
+    maxPendingAudioBytes: config.maxPendingAudioBytes,
     label: ws.uid,
   });
 
@@ -173,20 +205,41 @@ wss.on('connection', (ws) => {
     ws.close();
   }, config.maxSessionDurationMs);
 
+  // Per-connection inbound audio rate ceiling (see config.js): the app
+  // sends ~32 KB/s, so anything sustaining 4x that is flooding — close it
+  // rather than forwarding unbounded audio to Speech-to-Text at our cost.
+  const audioRateLimiter = new AudioRateLimiter({
+    bytesPerSecond: config.maxAudioBytesPerSecond,
+    burstBytes: config.audioRateLimitBurstBytes,
+  });
+  let audioRateExceeded = false;
+
   ws.on('message', (data, isBinary) => {
     if (isBinary) {
+      if (!audioRateLimiter.tryConsume(data.length)) {
+        if (!audioRateExceeded) {
+          audioRateExceeded = true;
+          console.warn(`closing session uid=${ws.uid}: inbound audio rate exceeded`);
+          send({ type: 'error', message: 'audio_rate_exceeded' });
+          ws.close(1008, 'audio rate exceeded');
+        }
+        return;
+      }
       session.pushAudio(data);
     }
     // Non-binary (text/JSON) control messages are reserved for future use
     // (e.g. renegotiating sample rate); ignored for now.
   });
 
-  const cleanup = () => {
+  // once(): ws normally emits both 'error' and 'close' for one disconnect,
+  // and releasing the session slot twice could free the slot of a new
+  // session this uid opened in between (see connectionGuards.js).
+  const cleanup = once(() => {
     clearTimeout(maxDurationTimer);
     session.stop();
     translationPipeline.stop();
-    sessionLimiter.release(ws.uid);
-  };
+    sessionLimiter.release(ws.uid, Date.now());
+  });
 
   ws.on('close', () => {
     console.log(`client disconnected uid=${ws.uid}`);

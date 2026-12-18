@@ -64,6 +64,19 @@ const config = {
   maxConnectsPerWindow: parseInt(process.env.MAX_CONNECTS_PER_WINDOW || '10', 10),
   rateLimitWindowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS || String(5 * 60 * 1000), 10),
   maxSessionDurationMs: parseInt(process.env.MAX_SESSION_DURATION_MS || String(30 * 60 * 1000), 10),
+
+  // Inbound audio guards (see server.js / connectionGuards.js /
+  // speechSession.js). The app sends 16 kHz LINEAR16 mono ≈ 32 KB/s in
+  // ~16 KB chunks, so a 64 KB max WebSocket message and a sustained
+  // 128 KB/s ceiling (4x the real rate, with a 256 KB burst allowance for
+  // network catch-up) never affect a legitimate client, but stop a
+  // flooding one from running up Speech-to-Text cost or memory. The
+  // pending-audio cap bounds what queues up while the STT stream is down
+  // or applying backpressure (~16 seconds of audio).
+  wsMaxPayloadBytes: parseInt(process.env.WS_MAX_PAYLOAD_BYTES || String(64 * 1024), 10),
+  maxAudioBytesPerSecond: parseInt(process.env.MAX_AUDIO_BYTES_PER_SECOND || String(128 * 1024), 10),
+  audioRateLimitBurstBytes: parseInt(process.env.AUDIO_RATE_LIMIT_BURST_BYTES || String(256 * 1024), 10),
+  maxPendingAudioBytes: parseInt(process.env.MAX_PENDING_AUDIO_BYTES || String(512 * 1024), 10),
 };
 
 module.exports = config;

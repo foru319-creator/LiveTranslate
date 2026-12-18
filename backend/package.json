@@ -9,7 +9,7 @@
   },
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test-force-exit --test test/speechSession.test.js test/auth.test.js test/sessionLimiter.test.js test/translationPipeline.test.js"
+    "test": "node --test-force-exit --test test/speechSession.test.js test/auth.test.js test/sessionLimiter.test.js test/translationPipeline.test.js test/connectionGuards.test.js"
   },
   "dependencies": {
     "@google-cloud/speech": "^8.1.0",

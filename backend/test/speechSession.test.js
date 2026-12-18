@@ -10,9 +10,13 @@ class FakeStream extends EventEmitter {
     super();
     this.written = [];
     this.ended = false;
+    // Set to false to simulate stream backpressure (write() returning
+    // false until a 'drain' event is emitted).
+    this.writeReturnValue = true;
   }
   write(msg) {
     this.written.push(msg);
+    return this.writeReturnValue;
   }
   end() {
     this.ended = true;
@@ -296,4 +300,107 @@ test('stop() ends the stream and further pushAudio is a no-op', () => {
   assert.equal(streams[0].ended, true);
   session.pushAudio(Buffer.from([1]));
   assert.equal(streams.length, 1);
+});
+
+test('a planned restart does NOT replay recently-sent audio into the new stream', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { session, streams } = makeSession({ restartMs: 1000 });
+  session.start();
+
+  // Sent to stream #1 and never finalized — but the restart is planned and
+  // closes stream #1 cleanly, so replaying would duplicate this speech.
+  session.pushAudio(Buffer.from([1]));
+  session.pushAudio(Buffer.from([2]));
+  t.mock.timers.tick(1000); // scheduled restart
+
+  assert.equal(streams.length, 2);
+  assert.equal(streams[0].ended, true);
+  const audioBytes = streams[1].written.filter((w) => w.audio).map((w) => w.audio[0]);
+  assert.deepEqual(audioBytes, []);
+});
+
+test('responses from a retired stream are ignored after a planned restart', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { session, streams } = makeSession({ restartMs: 1000 });
+  session.start();
+
+  const events = [];
+  session.on('partial', (e) => events.push(e.text));
+  session.on('final', (e) => events.push(e.text));
+
+  t.mock.timers.tick(1000); // scheduled restart: stream #1 retired, #2 current
+
+  // A late final from the old stream must not surface as a duplicate caption.
+  streams[0].emit('data', {
+    results: [{ isFinal: true, languageCode: 'en-US', alternatives: [{ transcript: 'stale' }] }],
+  });
+  streams[1].emit('data', {
+    results: [{ isFinal: true, languageCode: 'en-US', alternatives: [{ transcript: 'fresh' }] }],
+  });
+
+  assert.deepEqual(events, ['fresh']);
+});
+
+test('restart timer firing during error backoff opens exactly one stream (no leaked duplicate)', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { session, streams } = makeSession({ restartMs: 1000 });
+  session.start();
+
+  session.pushAudio(Buffer.from([1]));
+  t.mock.timers.tick(800);
+  streams[0].emit('error', new Error('boom')); // retry scheduled for t=1300
+  t.mock.timers.tick(200); // t=1000: scheduled restart fires during backoff
+
+  assert.equal(streams.length, 2);
+  // The previous stream died by error, so its unconfirmed tail is replayed
+  // even though the restart timer is what reopened the stream.
+  const audioBytes = streams[1].written.filter((w) => w.audio).map((w) => w.audio[0]);
+  assert.deepEqual(audioBytes, [1]);
+
+  t.mock.timers.tick(500); // t=1500: the cancelled retry (t=1300) must not fire
+  assert.equal(streams.length, 2);
+});
+
+test('stop() during error backoff cancels the pending reconnect', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { session, streams } = makeSession({ restartMs: 100000 });
+  session.start();
+
+  streams[0].emit('error', new Error('boom')); // retry scheduled
+  session.stop();
+  t.mock.timers.tick(10000);
+
+  assert.equal(streams.length, 1);
+});
+
+test('pending audio is capped: oldest queued chunks are dropped over the limit', () => {
+  const { session, streams } = makeSession({ maxPendingAudioBytes: 4 });
+  // Not started yet, so everything queues in pendingAudio.
+  session.pushAudio(Buffer.from([1, 1])); // 2 bytes
+  session.pushAudio(Buffer.from([2, 2])); // 4 bytes total: at cap
+  session.pushAudio(Buffer.from([3, 3])); // over cap: [1,1] dropped
+  session.pushAudio(Buffer.from([4, 4, 4, 4, 4])); // single chunk over cap: dropped outright
+
+  session.start();
+  const audioBytes = streams[0].written.filter((w) => w.audio).map((w) => w.audio[0]);
+  assert.deepEqual(audioBytes, [2, 3]);
+});
+
+test('stream backpressure queues audio until drain instead of writing unboundedly', () => {
+  const { session, streams } = makeSession();
+  session.start();
+  const stream = streams[0];
+
+  stream.writeReturnValue = false; // stream buffer full
+  session.pushAudio(Buffer.from([1])); // written, but signals backpressure
+  session.pushAudio(Buffer.from([2])); // must queue, not write
+  assert.deepEqual(stream.written.filter((w) => w.audio).map((w) => w.audio[0]), [1]);
+
+  stream.writeReturnValue = true;
+  stream.emit('drain');
+  assert.deepEqual(stream.written.filter((w) => w.audio).map((w) => w.audio[0]), [1, 2]);
+
+  // And normal writing resumes after the drain.
+  session.pushAudio(Buffer.from([3]));
+  assert.deepEqual(stream.written.filter((w) => w.audio).map((w) => w.audio[0]), [1, 2, 3]);
 });

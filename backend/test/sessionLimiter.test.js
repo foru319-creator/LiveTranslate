@@ -70,3 +70,36 @@ test('rate limit window slides: old attempts age out', () => {
   // ...but once the window has fully elapsed, older attempts age out.
   assert.equal(limiter.tryAcquire('u1', now + 1300).allowed, true);
 });
+
+test('release() prunes a uid whose connect history has fully aged out (no memory leak)', () => {
+  const limiter = makeLimiter({ windowMs: 1000 });
+  const now = 1_000_000;
+
+  limiter.tryAcquire('u1', now);
+  // Released while still inside the window: history is kept, or the rate
+  // limit would reset on every disconnect.
+  limiter.release('u1', now + 100);
+  assert.equal(limiter.connectTimestampsByUid.has('u1'), true);
+
+  // A later session released after the window has passed leaves no entry.
+  limiter.tryAcquire('u1', now + 2000);
+  limiter.release('u1', now + 2000 + 1001);
+  assert.equal(limiter.connectTimestampsByUid.has('u1'), false);
+  assert.equal(limiter.activeCountByUid.has('u1'), false);
+});
+
+test('tryAcquire sweeps aged-out uids once the tracked map grows past the prune threshold', () => {
+  const limiter = makeLimiter({ maxConnectsPerWindow: 100, windowMs: 1000, pruneThreshold: 3 });
+  const now = 1_000_000;
+
+  // Four one-shot uids (as minted freely by anonymous auth) that never return.
+  for (const uid of ['a', 'b', 'c', 'd']) {
+    limiter.tryAcquire(uid, now);
+    limiter.release(uid, now);
+  }
+  assert.equal(limiter.connectTimestampsByUid.size, 4);
+
+  // After the window passes, the next acquire sweeps all four stale entries.
+  limiter.tryAcquire('e', now + 2000);
+  assert.deepEqual([...limiter.connectTimestampsByUid.keys()], ['e']);
+});
