@@ -37,6 +37,14 @@ class SpeechSession extends EventEmitter {
     // 'final' — only trailing silence (harmless to replay) or a new
     // utterance's un-transcribed onset (exactly what needs recovering).
     audioReplayWindowMs = 3000,
+    // Cap on audio queued while no stream is accepting writes (stream down
+    // between reconnects, or applying backpressure). At ~32 KB/s for
+    // 16 kHz LINEAR16 mono, 512 KB is ~16 seconds — far longer than any
+    // reconnect gap; beyond that the oldest queued audio is dropped rather
+    // than letting a stuck stream or a flooding client grow memory without
+    // bound. Dropping the *oldest* (not the newest) keeps the captions as
+    // close to live as possible when the stream comes back.
+    maxPendingAudioBytes = 512 * 1024,
     // Diagnostic-only tag (e.g. the caller's uid) prefixed to this session's
     // log lines so concurrent sessions can be told apart in Cloud Run logs.
     // Never read back for any logic decision.
@@ -53,11 +61,22 @@ class SpeechSession extends EventEmitter {
     this.endpointingSensitivity = endpointingSensitivity;
     this.speechEndTimeoutSeconds = speechEndTimeoutSeconds;
     this.audioReplayWindowMs = audioReplayWindowMs;
+    this.maxPendingAudioBytes = maxPendingAudioBytes;
     this.label = label || 'session';
 
     this.currentStream = null;
     this.restartTimer = null;
+    // Pending reconnect-after-error timer, if any. Tracked (rather than a
+    // bare setTimeout) so a scheduled restart or stop() can cancel it —
+    // otherwise the restart timer firing during error backoff opens one
+    // stream and the backoff timer then opens a second, leaking the first.
+    this.retryTimer = null;
+    // True while the current stream's write() has returned false and we're
+    // waiting for its 'drain' event; audio queues in pendingAudio meanwhile
+    // instead of piling into the stream's internal buffer unboundedly.
+    this.streamBackpressured = false;
     this.pendingAudio = [];
+    this.pendingAudioBytes = 0;
     // Rolling window of { buffer, atMs } for audio already written to
     // whichever stream was current at the time — NOT audio still waiting in
     // pendingAudio. Replayed into a new stream on reconnect (see
@@ -103,11 +122,56 @@ class SpeechSession extends EventEmitter {
     if (this.frameCount % 20 === 0) {
       this._log(`received ${this.frameCount} audio frames so far (last frame ${buffer.length} bytes)`);
     }
-    if (this.currentStream) {
-      this.currentStream.write({ audio: buffer });
-      this._recordSentAudio(buffer);
+    if (this.currentStream && !this.streamBackpressured) {
+      this._writeAudio(this.currentStream, buffer);
     } else {
-      this.pendingAudio.push(buffer);
+      this._queuePendingAudio(buffer);
+    }
+  }
+
+  // Writes one audio chunk to a live stream and records it for possible
+  // replay. Honors stream backpressure: if write() returns false the
+  // stream's internal buffer is full, so further audio queues in
+  // pendingAudio (capped, see _queuePendingAudio) until 'drain' fires.
+  _writeAudio(stream, buffer) {
+    const accepted = stream.write({ audio: buffer });
+    this._recordSentAudio(buffer);
+    if (accepted === false && this.currentStream === stream) {
+      this.streamBackpressured = true;
+      stream.once('drain', () => {
+        if (this.currentStream !== stream) return; // stale stream; a newer one owns the queue now
+        this.streamBackpressured = false;
+        this._flushPendingAudio();
+      });
+    }
+  }
+
+  // Queues audio that can't be written yet, dropping the oldest queued
+  // chunks once over maxPendingAudioBytes (see the constructor comment for
+  // why oldest-first). A single chunk larger than the whole cap is dropped
+  // outright — it can never fit.
+  _queuePendingAudio(buffer) {
+    if (buffer.length > this.maxPendingAudioBytes) {
+      this._log(`dropping oversized audio chunk (${buffer.length} bytes > pending cap ${this.maxPendingAudioBytes})`);
+      return;
+    }
+    this.pendingAudio.push(buffer);
+    this.pendingAudioBytes += buffer.length;
+    while (this.pendingAudioBytes > this.maxPendingAudioBytes && this.pendingAudio.length > 0) {
+      const dropped = this.pendingAudio.shift();
+      this.pendingAudioBytes -= dropped.length;
+      this._log(`pending audio over cap; dropped oldest queued chunk (${dropped.length} bytes)`);
+    }
+  }
+
+  // Writes queued audio to the current stream, in order, stopping (and
+  // keeping the remainder queued) if the stream applies backpressure
+  // mid-flush — the 'drain' handler registered by _writeAudio resumes it.
+  _flushPendingAudio() {
+    while (this.currentStream && !this.streamBackpressured && this.pendingAudio.length > 0) {
+      const buffer = this.pendingAudio.shift();
+      this.pendingAudioBytes -= buffer.length;
+      this._writeAudio(this.currentStream, buffer);
     }
   }
 
@@ -127,11 +191,14 @@ class SpeechSession extends EventEmitter {
     if (this.closed) return;
     this.closed = true;
     this._clearRestartTimer();
+    this._clearRetryTimer();
+    this.streamBackpressured = false;
     if (this.currentStream) {
       try { this.currentStream.end(); } catch (_ignored) { /* already closed */ }
       this.currentStream = null;
     }
     this.pendingAudio = [];
+    this.pendingAudioBytes = 0;
     this.recentSentAudio = [];
   }
 
@@ -174,48 +241,65 @@ class SpeechSession extends EventEmitter {
     };
   }
 
-  _openStream() {
+  // `replay` is true only when reopening after the previous stream *died*
+  // (error/unexpected end): that stream may never have finished recognizing
+  // the last few seconds sent to it, so they are replayed into the new one.
+  // A planned restart (see _restart) closes the old stream cleanly, and
+  // replaying there would duplicate ~3s of speech the old stream already
+  // transcribed — duplicate captions and double translation cost every
+  // restart interval.
+  _openStream({ replay = false } = {}) {
     this.streamOpenCount += 1;
     this.currentStreamStartedAtMs = Date.now();
     this._log(`opening STT stream (#${this.streamOpenCount})`);
     const stream = this.speechClient._streamingRecognize();
 
-    stream.on('data', (response) => this._handleResponse(response));
+    stream.on('data', (response) => this._handleResponse(response, stream));
     stream.on('error', (err) => this._handleStreamError(err, stream));
     stream.on('end', () => this._handleStreamEnd(stream));
 
     stream.write(this._buildInitialRequest());
 
     this.currentStream = stream;
+    this.streamBackpressured = false;
 
-    // Reconnect only (empty on the very first open): replay audio already
-    // sent to the previous, now-dead stream — it may never have finished
-    // recognition there (see the lost-utterance investigation this fixes).
     // Written directly via stream.write(), not pushAudio(), so it doesn't
     // re-enter pendingAudio or get double-recorded into recentSentAudio.
     // Goes *before* pendingAudio to preserve chronological order: this is
     // older audio (sent to the dead stream) than whatever queued up after it
     // died.
-    if (this.recentSentAudio.length > 0) {
+    if (replay && this.recentSentAudio.length > 0) {
       this._log(`replaying ${this.recentSentAudio.length} recently-sent audio chunk(s) into the new stream (previous stream may not have finished recognizing them)`);
+      let backpressured = false;
       for (const { buffer } of this.recentSentAudio) {
-        stream.write({ audio: buffer });
+        // write() returning false still means the chunk was accepted into
+        // the stream's buffer, so the whole (bounded, ~3s) replay is
+        // written; backpressure only pauses *new* audio until 'drain'.
+        if (stream.write({ audio: buffer }) === false) backpressured = true;
+      }
+      if (backpressured) {
+        this.streamBackpressured = true;
+        stream.once('drain', () => {
+          if (this.currentStream !== stream) return;
+          this.streamBackpressured = false;
+          this._flushPendingAudio();
+        });
       }
     }
 
-    if (this.pendingAudio.length > 0) {
-      const queued = this.pendingAudio;
-      this.pendingAudio = [];
-      for (const buffer of queued) {
-        stream.write({ audio: buffer });
-      }
-    }
+    this._flushPendingAudio();
 
     this._log(`stream ready (#${this.streamOpenCount})`);
     this.emit('ready');
   }
 
-  _handleResponse(response) {
+  _handleResponse(response, stream) {
+    // Responses from a retired stream (planned restart, or one replaced
+    // after an error) must not be emitted: the replacement stream is
+    // already transcribing the same speech, so a late final from the old
+    // one would surface as a duplicate caption. Same identity check
+    // _handleStreamError already applies to errors.
+    if (stream && this.currentStream !== stream) return;
     // A real response proves the stream recovered; only now is it safe to
     // reset the crash-loop counter (resetting merely on stream *open* would
     // let a stream that fails immediately after each reopen retry forever).
@@ -335,6 +419,7 @@ class SpeechSession extends EventEmitter {
   _handleStreamError(err, stream) {
     if (this.currentStream !== stream) return; // stale stream from a completed restart
     this.currentStream = null;
+    this.streamBackpressured = false;
     this._log(`stream error (restart attempt ${this.restartAttempts + 1}): ${err.message || err}`);
     this.emit('streamError', err);
 
@@ -349,8 +434,20 @@ class SpeechSession extends EventEmitter {
       return;
     }
     const delay = Math.min(500 * this.restartAttempts, 5000);
-    setTimeout(() => {
-      if (!this.closed) this._openStream();
+    // Tracked in this.retryTimer so _restart()/stop() can cancel it: if
+    // the scheduled-restart timer fires during this backoff, it opens the
+    // replacement stream itself, and this timer must not then open a
+    // second one and leak the first.
+    this._clearRetryTimer();
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      if (this.closed || this.currentStream) return;
+      // The previous stream died, so replay the unconfirmed tail into the
+      // new one (see _openStream). The new stream also gets a full
+      // restart interval of its own, rather than inheriting whatever was
+      // left of the dead stream's.
+      this._openStream({ replay: true });
+      this._armRestartTimer();
     }, delay);
   }
 
@@ -374,6 +471,13 @@ class SpeechSession extends EventEmitter {
     }
   }
 
+  _clearRetryTimer() {
+    if (this.retryTimer) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = null;
+    }
+  }
+
   // Retires the old stream before opening its replacement, matching Google's
   // own documented "infinite streaming" restart pattern for this API (close
   // fully, then reopen) rather than briefly overlapping two live streams on
@@ -383,12 +487,26 @@ class SpeechSession extends EventEmitter {
   _restart() {
     if (this.closed) return;
     this._log(`scheduled restart (closing stream #${this.streamOpenCount})`);
+    // If a reconnect-after-error is still in its backoff, this restart
+    // supersedes it: cancel the retry so it can't open a second stream
+    // alongside the one opened here. The previous stream died by error in
+    // that case, so its unconfirmed tail still gets replayed; a clean
+    // planned restart of a live stream replays nothing (see _openStream).
+    const retryWasPending = this.retryTimer !== null;
+    this._clearRetryTimer();
     const old = this.currentStream;
     this.currentStream = null;
+    this.streamBackpressured = false;
     if (old) {
       try { old.end(); } catch (_ignored) { /* already closed */ }
     }
-    this._openStream();
+    if (!retryWasPending) {
+      // Audio sent to the cleanly-retired stream is either transcribed or
+      // superseded by what the new stream hears next; keeping it would let
+      // a later error replay speech from before this restart.
+      this.recentSentAudio = [];
+    }
+    this._openStream({ replay: retryWasPending });
     this._armRestartTimer();
   }
 }
