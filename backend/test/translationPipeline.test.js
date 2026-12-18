@@ -275,3 +275,107 @@ test('stop() cancels a pending debounced partial', (t) => {
 
   assert.equal(translationClient.calls.length, 0);
 });
+
+// --- Two-layer translation: partials fast (v2), finals via LLM ---
+
+// Lets the LLM race/fallback promise chain fully settle.
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+function makeFakeLlmClient(behavior) {
+  const calls = [];
+  return {
+    calls,
+    translateFinal(args) {
+      calls.push(args);
+      return behavior(args);
+    },
+  };
+}
+
+test('partials stay on the fast v2 path even when an LLM client is configured', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const llmTranslationClient = makeFakeLlmClient(async () => 'LLM');
+  const { pipeline, translationClient } = makePipeline({ llmTranslationClient, partialDebounceMs: 150 });
+
+  pipeline.handleTranscript('hello there', 'en-US', false);
+  t.mock.timers.tick(150);
+
+  assert.equal(llmTranslationClient.calls.length, 0);
+  assert.equal(translationClient.calls.length, 1);
+});
+
+test('a final goes through the LLM with speaker gender and prior-final context', async () => {
+  const llmTranslationClient = makeFakeLlmClient(async ({ text }) => `LLM:${text}`);
+  const { pipeline, translationClient } = makePipeline({
+    llmTranslationClient,
+    speakerGender: 'female',
+  });
+  const events = [];
+  pipeline.on('translated', (e) => events.push(e));
+
+  pipeline.handleTranscript('first line', 'en-US', true);
+  await flush();
+  pipeline.handleTranscript('second line', 'en-US', true);
+  await flush();
+
+  assert.equal(translationClient.calls.length, 0); // v2 untouched
+  assert.equal(llmTranslationClient.calls.length, 2);
+  assert.equal(llmTranslationClient.calls[0].speakerGender, 'female');
+  assert.deepEqual(llmTranslationClient.calls[0].context, []);
+  assert.deepEqual(llmTranslationClient.calls[1].context, [
+    { sourceText: 'first line', translatedText: 'LLM:first line' },
+  ]);
+  assert.deepEqual(events.map((e) => e.translatedText), ['LLM:first line', 'LLM:second line']);
+});
+
+test('LLM error falls back to Cloud Translation v2 for the same final', async () => {
+  const llmTranslationClient = makeFakeLlmClient(async () => { throw new Error('HTTP 403'); });
+  const { pipeline, translationClient } = makePipeline({ llmTranslationClient });
+  const events = [];
+  pipeline.on('translated', (e) => events.push(e));
+
+  pipeline.handleTranscript('hello there', 'en-US', true);
+  await flush();
+  assert.equal(translationClient.calls.length, 1);
+  translationClient.resolveNext('שלום');
+  await flush();
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0].translatedText, 'שלום');
+  assert.equal(events[0].isFinal, true);
+});
+
+test('LLM timeout falls back to v2 instead of losing the subtitle', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const llmTranslationClient = makeFakeLlmClient(() => new Promise(() => {})); // never resolves
+  const { pipeline, translationClient } = makePipeline({
+    llmTranslationClient,
+    llmTimeoutMs: 2500,
+  });
+  const events = [];
+  pipeline.on('translated', (e) => events.push(e));
+
+  pipeline.handleTranscript('hello there', 'en-US', true);
+  assert.equal(translationClient.calls.length, 0);
+
+  t.mock.timers.tick(2500);
+  await flush();
+  assert.equal(translationClient.calls.length, 1);
+  translationClient.resolveNext('שלום');
+  await flush();
+
+  assert.equal(events.length, 1);
+  assert.equal(events[0].translatedText, 'שלום');
+});
+
+test('without an LLM client, finals use v2 exactly as before', async () => {
+  const { pipeline, translationClient } = makePipeline();
+  const events = [];
+  pipeline.on('translated', (e) => events.push(e));
+
+  pipeline.handleTranscript('hello there', 'en-US', true);
+  assert.equal(translationClient.calls.length, 1);
+  translationClient.resolveNext('שלום');
+  await Promise.resolve();
+  assert.equal(events[0].translatedText, 'שלום');
+});

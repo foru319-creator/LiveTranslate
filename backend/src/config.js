@@ -15,7 +15,10 @@ const config = {
   // per-region locations like "us-central1") as of the current Speech-to-Text
   // docs. This is independent of which Cloud Run region the service itself
   // runs in.
-  speechLocation: process.env.SPEECH_LOCATION || 'us',
+  // 'eu' (not 'us'): Chirp 3 is GA in both multi-regions, and the app's
+  // users are in Israel — the eu endpoint plus a europe-west1 Cloud Run
+  // deployment (see README) keeps every network hop short.
+  speechLocation: process.env.SPEECH_LOCATION || 'eu',
   speechModel: process.env.SPEECH_MODEL || 'chirp_3',
 
   // Chirp 3's default endpointing (ENDPOINTING_SENSITIVITY_STANDARD) is
@@ -55,7 +58,19 @@ const config = {
   // Cloud Translation. Every new partial resets this, so a fast run of
   // interim updates collapses into one translation call instead of one per
   // tiny fragment — short enough to still feel live.
-  translationPartialDebounceMs: parseInt(process.env.TRANSLATION_PARTIAL_DEBOUNCE_MS || '400', 10),
+  translationPartialDebounceMs: parseInt(process.env.TRANSLATION_PARTIAL_DEBOUNCE_MS || '150', 10),
+
+  // LLM layer for finals (see llmTranslationClient.js): Gemini on Vertex
+  // AI with recent-final context and speaker gender, for gender agreement,
+  // slang and register that sentence-by-sentence NMT misses. Partials stay
+  // on fast Cloud Translation v2; finals fall back to v2 on LLM
+  // timeout/error. Set LLM_TRANSLATION_ENABLED=false to disable entirely
+  // (e.g. before the Vertex AI API / IAM role are set up in the project).
+  llmTranslationEnabled: process.env.LLM_TRANSLATION_ENABLED !== 'false',
+  geminiModel: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
+  vertexLocation: process.env.VERTEX_LOCATION || 'europe-west1',
+  llmTranslationTimeoutMs: parseInt(process.env.LLM_TRANSLATION_TIMEOUT_MS || '2500', 10),
+  llmContextSize: parseInt(process.env.LLM_CONTEXT_SIZE || '5', 10),
 
   // Cost/abuse controls: how many concurrent sessions one authenticated user
   // may hold, how often they may open new ones, and a hard ceiling on how
@@ -67,7 +82,8 @@ const config = {
 
   // Inbound audio guards (see server.js / connectionGuards.js /
   // speechSession.js). The app sends 16 kHz LINEAR16 mono ≈ 32 KB/s in
-  // ~16 KB chunks, so a 64 KB max WebSocket message and a sustained
+  // ~3.2 KB chunks (100 ms each, 10 messages/sec), so a 64 KB max
+  // WebSocket message and a sustained
   // 128 KB/s ceiling (4x the real rate, with a 256 KB burst allowance for
   // network catch-up) never affect a legitimate client, but stop a
   // flooding one from running up Speech-to-Text cost or memory. The

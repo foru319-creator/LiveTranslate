@@ -44,11 +44,12 @@ public class OverlayService extends Service {
     private GradientDrawable normalButtonBackground;
     private GradientDrawable closeButtonBackground;
 
-    // How long a partial result must stay unchanged before it gets
-    // translated. Every new partial from the same utterance resets this, so
-    // translation only fires once the text has settled for a moment instead
-    // of on every tiny interim update — but short enough to still feel live.
-    private static final long PARTIAL_TRANSLATE_DEBOUNCE_MS = 400L;
+    // On-device (ML Kit fallback) partials are translated immediately: the
+    // backend already debounces its own partial translations, and this
+    // path only runs when the backend couldn't translate — adding another
+    // wait here would just stack latency on top of the backend's. The seq
+    // guard in translateToHebrew() still drops stale results.
+    private static final long PARTIAL_TRANSLATE_DEBOUNCE_MS = 0L;
 
     // A lone word is rarely a coherent phrase on its own and translates
     // poorly in isolation — wait for a partial to grow at least this many

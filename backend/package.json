@@ -9,12 +9,13 @@
   },
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test-force-exit --test test/speechSession.test.js test/auth.test.js test/sessionLimiter.test.js test/translationPipeline.test.js test/connectionGuards.test.js"
+    "test": "node --test-force-exit --test test/speechSession.test.js test/auth.test.js test/sessionLimiter.test.js test/translationPipeline.test.js test/connectionGuards.test.js test/llmTranslationClient.test.js"
   },
   "dependencies": {
     "@google-cloud/speech": "^8.1.0",
     "@google-cloud/translate": "^10.1.0",
     "firebase-admin": "^14.4.0",
+    "google-auth-library": "^11.4.1",
     "ws": "^8.21.3"
   }
 }

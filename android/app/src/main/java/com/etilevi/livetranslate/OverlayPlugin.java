@@ -79,6 +79,10 @@ public class OverlayPlugin extends Plugin {
 
     @PluginMethod
     public void startAudioCapture(PluginCall call) {
+        // Speaker gender from the UI picker ("female"/"male"/"unknown"),
+        // forwarded to the backend as a WebSocket query param. Set before
+        // the permission flow so it's in place whenever capture starts.
+        BackendConfig.setSpeakerGender(call.getString("speakerGender", "unknown"));
         if (getPermissionState("microphone") != PermissionState.GRANTED) {
             requestPermissionForAlias("microphone", call, "microphonePermissionCallback");
             return;

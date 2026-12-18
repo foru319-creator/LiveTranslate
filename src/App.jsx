@@ -22,6 +22,9 @@ const languages = [
 
 function App() {
   const [targetLanguage, setTargetLanguage] = useState('עברית')
+  // Speaker gender for correct Hebrew gender agreement in the backend's
+  // LLM translation layer: 'unknown' lets the model infer from context.
+  const [speakerGender, setSpeakerGender] = useState('unknown')
   const [isActive, setIsActive] = useState(false)
   const [statusMessage, setStatusMessage] = useState('מוכן להפעלה')
 
@@ -66,7 +69,7 @@ function App() {
 
       setStatusMessage('ממתין לאישור Android לקליטת שמע…')
       await Overlay.start()
-      await Overlay.startAudioCapture()
+      await Overlay.startAudioCapture({ speakerGender })
       setIsActive(true)
       setStatusMessage('קליטת השמע פעילה')
     } catch (error) {
@@ -111,6 +114,19 @@ function App() {
                 {language}
               </option>
             ))}
+          </select>
+        </div>
+
+        <div className="field-group">
+          <label htmlFor="speaker-gender">מי מדבר/ת בסרטון</label>
+          <select
+            id="speaker-gender"
+            value={speakerGender}
+            onChange={(event) => setSpeakerGender(event.target.value)}
+          >
+            <option value="unknown">אוטומטי</option>
+            <option value="female">אישה</option>
+            <option value="male">גבר</option>
           </select>
         </div>
 
