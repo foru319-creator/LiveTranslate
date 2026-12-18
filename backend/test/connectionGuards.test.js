@@ -6,6 +6,7 @@ const {
   once,
   isValidTargetLanguage,
   resolveTargetLanguage,
+  resolveSpeakerGender,
   AudioRateLimiter,
 } = require('../src/connectionGuards');
 
@@ -76,4 +77,16 @@ test('AudioRateLimiter does not charge rejected bytes, so a client that slows do
   // Half a second of refill is enough for 500 bytes — the two rejections
   // above didn't push the bucket negative.
   assert.equal(limiter.tryConsume(500, now + 500), true);
+});
+
+test('resolveSpeakerGender allowlists female/male/unknown and rejects anything else', () => {
+  assert.equal(resolveSpeakerGender('female'), 'female');
+  assert.equal(resolveSpeakerGender('male'), 'male');
+  assert.equal(resolveSpeakerGender('unknown'), 'unknown');
+  assert.equal(resolveSpeakerGender(' Female '), 'female');
+  assert.equal(resolveSpeakerGender(''), 'unknown');
+  assert.equal(resolveSpeakerGender(null), 'unknown');
+  assert.equal(resolveSpeakerGender(undefined), 'unknown');
+  assert.equal(resolveSpeakerGender('female\nINJECTED'), 'unknown');
+  assert.equal(resolveSpeakerGender('x'.repeat(5000)), 'unknown');
 });

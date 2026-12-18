@@ -70,4 +70,16 @@ class AudioRateLimiter {
   }
 }
 
-module.exports = { once, isValidTargetLanguage, resolveTargetLanguage, AudioRateLimiter };
+// Speaker gender, used by the LLM translation layer for grammatical
+// gender agreement (e.g. Hebrew זכר/נקבה). A closed allowlist, same
+// treatment as targetLanguage: anything else becomes 'unknown', which
+// tells the model to infer from context.
+const SPEAKER_GENDERS = new Set(['female', 'male', 'unknown']);
+
+function resolveSpeakerGender(value) {
+  if (typeof value !== 'string') return 'unknown';
+  const normalized = value.trim().toLowerCase();
+  return SPEAKER_GENDERS.has(normalized) ? normalized : 'unknown';
+}
+
+module.exports = { once, isValidTargetLanguage, resolveTargetLanguage, resolveSpeakerGender, AudioRateLimiter };

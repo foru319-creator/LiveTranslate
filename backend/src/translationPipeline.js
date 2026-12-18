@@ -2,7 +2,7 @@
 
 const EventEmitter = require('events');
 
-const DEFAULT_PARTIAL_DEBOUNCE_MS = 400;
+const DEFAULT_PARTIAL_DEBOUNCE_MS = 150;
 const MIN_PARTIAL_WORD_COUNT = 2;
 // How many recent valid (non-und) languageCodes feed the majority vote.
 // Small on purpose: big enough to smooth a one-off flapped result, small
@@ -10,6 +10,14 @@ const MIN_PARTIAL_WORD_COUNT = 2;
 // takes over within a handful of utterances instead of being stuck forever
 // on whatever language dominated earlier in the session.
 const DEFAULT_LANGUAGE_HISTORY_SIZE = 5;
+// Two-layer translation: partials go through fast Cloud Translation v2 so
+// a subtitle appears immediately; finals go through an LLM (Gemini on
+// Vertex AI) with the last few final pairs as context, for correct gender
+// agreement, slang and register. The LLM gets a hard timeout and any
+// failure falls back to v2 for that final — quality layer, never a
+// single point of failure.
+const DEFAULT_LLM_TIMEOUT_MS = 2500;
+const DEFAULT_LLM_CONTEXT_SIZE = 5;
 
 // Turns Chirp 3's raw partial/final transcripts into translated text, one
 // instance per WebSocket connection.
@@ -34,6 +42,10 @@ const DEFAULT_LANGUAGE_HISTORY_SIZE = 5;
 class TranslationPipeline extends EventEmitter {
   constructor({
     translationClient,
+    llmTranslationClient = null,
+    speakerGender = 'unknown',
+    llmTimeoutMs = DEFAULT_LLM_TIMEOUT_MS,
+    llmContextSize = DEFAULT_LLM_CONTEXT_SIZE,
     targetLanguage = 'he',
     partialDebounceMs = DEFAULT_PARTIAL_DEBOUNCE_MS,
     minPartialWordCount = MIN_PARTIAL_WORD_COUNT,
@@ -42,6 +54,11 @@ class TranslationPipeline extends EventEmitter {
   }) {
     super();
     this.translationClient = translationClient;
+    // Null disables the LLM layer entirely (finals use v2 like partials).
+    this.llmTranslationClient = llmTranslationClient;
+    this.speakerGender = speakerGender;
+    this.llmTimeoutMs = llmTimeoutMs;
+    this.llmContextSize = llmContextSize;
     this.targetLanguage = targetLanguage;
     this.partialDebounceMs = partialDebounceMs;
     this.minPartialWordCount = minPartialWordCount;
@@ -59,6 +76,9 @@ class TranslationPipeline extends EventEmitter {
     this.stableSourceLanguage = null;
     this.pendingPartialTimer = null;
     this.closed = false;
+    // Recent final (source, translation) pairs, seq-ordered, sent to the
+    // LLM as context. In-memory per connection only; never logged.
+    this.finalHistory = [];
   }
 
   // Lets a future UI-selected target language override the default without
@@ -154,6 +174,7 @@ class TranslationPipeline extends EventEmitter {
       this._log(`source already matches target (${sourceLanguage}), passthrough seq=${seq}`
         + timingSuffix(sttReceivedAtMs, receivedAtMs, now, now));
       this.lastAppliedSeq = seq;
+      if (isFinal) this._rememberFinal(seq, text, text);
       this.emit('translated', {
         text, translatedText: text, sourceLanguage, targetLanguage: this.targetLanguage, isFinal, seq,
         sttReceivedAtMs, translateStartedAtMs: now, translateFinishedAtMs: now,
@@ -168,7 +189,9 @@ class TranslationPipeline extends EventEmitter {
       + (sttReceivedAtMs ? `, ${translateStartedAtMs - sttReceivedAtMs}ms since STT` : '')
       + `) text="${text}"`);
     try {
-      const translatedText = await this.translationClient.translateText(text, sourceLanguage, this.targetLanguage);
+      const translatedText = isFinal && this.llmTranslationClient
+        ? await this._translateFinalWithLlm(text, sourceLanguage, seq)
+        : await this.translationClient.translateText(text, sourceLanguage, this.targetLanguage);
       const translateFinishedAtMs = Date.now();
       if (this.closed) return;
       if (seq < this.lastAppliedSeq) {
@@ -176,7 +199,8 @@ class TranslationPipeline extends EventEmitter {
         return;
       }
       this.lastAppliedSeq = seq;
-      this._log(`translated seq=${seq} in ${translateFinishedAtMs - translateStartedAtMs}ms (Cloud Translation API call)`
+      if (isFinal) this._rememberFinal(seq, text, translatedText);
+      this._log(`translated seq=${seq} in ${translateFinishedAtMs - translateStartedAtMs}ms`
         + timingSuffix(sttReceivedAtMs, receivedAtMs, translateStartedAtMs, translateFinishedAtMs)
         + `: "${translatedText}"`);
       this.emit('translated', {
@@ -197,6 +221,50 @@ class TranslationPipeline extends EventEmitter {
         sttReceivedAtMs, translateStartedAtMs, translateFinishedAtMs,
         speechBeginAtMs, speechEndAtMs,
       });
+    }
+  }
+
+  // Final via LLM with a hard timeout; on timeout/error, fall back to
+  // Cloud Translation v2 for the same final so the subtitle still lands.
+  // Only lengths/status are logged here — never transcript text.
+  async _translateFinalWithLlm(text, sourceLanguage, seq) {
+    const context = this.finalHistory
+      .slice(-this.llmContextSize)
+      .map(({ sourceText, translatedText }) => ({ sourceText, translatedText }));
+    const controller = new AbortController();
+    let timer = null;
+    try {
+      return await Promise.race([
+        this.llmTranslationClient.translateFinal({
+          text,
+          sourceLanguage,
+          targetLanguage: this.targetLanguage,
+          speakerGender: this.speakerGender,
+          context,
+          signal: controller.signal,
+        }),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => {
+            controller.abort();
+            reject(new Error(`LLM translation timed out after ${this.llmTimeoutMs}ms`));
+          }, this.llmTimeoutMs);
+        }),
+      ]);
+    } catch (err) {
+      this._log(`LLM final translation failed seq=${seq} (${err.message || err}); falling back to Cloud Translation v2`);
+      return this.translationClient.translateText(text, sourceLanguage, this.targetLanguage);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  _rememberFinal(seq, sourceText, translatedText) {
+    // Finals can complete out of order (a slow LLM call vs the next
+    // final); keep history seq-ordered so the context reads chronologically.
+    this.finalHistory.push({ seq, sourceText, translatedText });
+    this.finalHistory.sort((a, b) => a.seq - b.seq);
+    if (this.finalHistory.length > this.llmContextSize) {
+      this.finalHistory = this.finalHistory.slice(-this.llmContextSize);
     }
   }
 

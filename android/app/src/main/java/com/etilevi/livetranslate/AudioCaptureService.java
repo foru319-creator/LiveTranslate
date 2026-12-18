@@ -36,12 +36,14 @@ public class AudioCaptureService extends Service {
     private static final int SAMPLE_RATE = 16000;
 
     // Size of each audio chunk handed to the WebSocket, independent of
-    // AudioRecord's internal capture buffer below. Google Speech-to-Text v2
-    // streaming rejects any single chunk over 25600 bytes with
-    // INVALID_ARGUMENT; 8000 samples * 2 bytes/sample (16-bit mono) = 16000
-    // bytes (500ms @ 16kHz), well under that limit with margin, and cuts
-    // latency in half versus the previous ~1s chunking.
-    private static final int CHUNK_SAMPLES = 8000;
+    // AudioRecord's internal capture buffer below. 1600 samples * 2
+    // bytes/sample (16-bit mono) = 3200 bytes = 100ms @ 16kHz. Small chunks
+    // keep the audio-to-subtitle latency low (a word waits at most ~100ms
+    // for its chunk to fill, vs ~500ms before) at the cost of 10 small
+    // WebSocket messages/sec — still only ~32 KB/s total, far under the
+    // backend's per-message and per-second audio guards, and far under
+    // Speech-to-Text v2 streaming's 25600-byte per-chunk limit.
+    private static final int CHUNK_SAMPLES = 1600;
 
     private MediaProjection mediaProjection;
     private AudioRecord audioRecord;
@@ -182,7 +184,6 @@ public class AudioCaptureService extends Service {
             // Stream every chunk to the cloud backend for transcription,
             // independent of the throttled level-meter broadcast below.
             int chunkBytes = read * 2;
-            Log.d(TAG, "sending audio chunk: " + chunkBytes + " bytes");
             cloudClient.sendAudio(shortsToPcm16Le(buffer, read, pcmBytes), chunkBytes);
 
             long now = System.currentTimeMillis();

@@ -9,9 +9,10 @@ const { SpeechClient } = require('@google-cloud/speech').v2;
 const SpeechSession = require('./speechSession');
 const SessionLimiter = require('./sessionLimiter');
 const TranslationClient = require('./translationClient');
+const LlmTranslationClient = require('./llmTranslationClient');
 const TranslationPipeline = require('./translationPipeline');
 const { extractBearerToken, createTokenVerifier } = require('./auth');
-const { once, resolveTargetLanguage, AudioRateLimiter } = require('./connectionGuards');
+const { once, resolveTargetLanguage, resolveSpeakerGender, AudioRateLimiter } = require('./connectionGuards');
 const config = require('./config');
 
 // On Cloud Run this picks up the attached service account automatically via
@@ -25,6 +26,17 @@ const speechClient = new SpeechClient({
 
 // Stateless and safe to share across every connection's TranslationPipeline.
 const translationClient = new TranslationClient({ projectId: config.projectId });
+
+// LLM layer for finals (Gemini on Vertex AI). Also stateless/shareable;
+// per-connection context lives in each TranslationPipeline. Null when
+// disabled by env — finals then use Cloud Translation v2 like partials.
+const llmTranslationClient = config.llmTranslationEnabled
+  ? new LlmTranslationClient({
+    projectId: config.projectId,
+    location: config.vertexLocation,
+    model: config.geminiModel,
+  })
+  : null;
 
 const sessionLimiter = new SessionLimiter({
   maxConcurrentPerUid: config.maxConcurrentSessionsPerUid,
@@ -42,7 +54,7 @@ const httpServer = http.createServer((req, res) => {
 // during the HTTP upgrade itself — before a WebSocket, let alone a Speech
 // session, is ever created for it.
 // maxPayload caps a single inbound message (the ws default is 100 MB):
-// audio arrives in ~16 KB chunks, so 64 KB is generous headroom while
+// audio arrives in ~3.2 KB chunks (100 ms), so 64 KB is generous headroom while
 // keeping one message from ballooning memory. ws closes the connection
 // with 1009 if a client exceeds it.
 const wss = new WebSocketServer({ noServer: true, maxPayload: config.wsMaxPayloadBytes });
@@ -66,6 +78,14 @@ httpServer.on('upgrade', async (req, socket, head) => {
   // change — ?targetLanguage=en alongside the existing /stream URL.
   // Validated against a strict language-code pattern: the raw value would
   // otherwise flow into the Translation API and the logs unchecked.
+  // Speaker gender for LLM gender agreement: ?speakerGender=female|male.
+  // Allowlist-validated; anything else (including absent) is 'unknown'.
+  const requestedSpeakerGender = searchParams.get('speakerGender');
+  const speakerGender = resolveSpeakerGender(requestedSpeakerGender);
+  if (requestedSpeakerGender && requestedSpeakerGender.trim().toLowerCase() !== speakerGender) {
+    console.warn(`ignoring invalid speakerGender param (length=${requestedSpeakerGender.length}); using unknown`);
+  }
+
   const requestedTargetLanguage = searchParams.get('targetLanguage');
   const targetLanguage = resolveTargetLanguage(requestedTargetLanguage, config.defaultTargetLanguage);
   if (requestedTargetLanguage && requestedTargetLanguage !== targetLanguage) {
@@ -110,6 +130,7 @@ httpServer.on('upgrade', async (req, socket, head) => {
       socket.removeListener('close', releaseIfNotUpgraded);
       ws.uid = uid;
       ws.targetLanguage = targetLanguage;
+      ws.speakerGender = speakerGender;
       wss.emit('connection', ws, req);
     });
   } catch (err) {
@@ -120,7 +141,7 @@ httpServer.on('upgrade', async (req, socket, head) => {
 });
 
 wss.on('connection', (ws) => {
-  console.log(`client connected uid=${ws.uid} targetLanguage=${ws.targetLanguage}`);
+  console.log(`client connected uid=${ws.uid} targetLanguage=${ws.targetLanguage} speakerGender=${ws.speakerGender}`);
 
   const session = new SpeechSession({
     speechClient,
@@ -139,6 +160,10 @@ wss.on('connection', (ws) => {
 
   const translationPipeline = new TranslationPipeline({
     translationClient,
+    llmTranslationClient,
+    speakerGender: ws.speakerGender,
+    llmTimeoutMs: config.llmTranslationTimeoutMs,
+    llmContextSize: config.llmContextSize,
     targetLanguage: ws.targetLanguage,
     partialDebounceMs: config.translationPartialDebounceMs,
     label: ws.uid,
