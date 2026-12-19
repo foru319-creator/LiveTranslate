@@ -4,24 +4,31 @@ import './App.css'
 
 const Overlay = registerPlugin('Overlay')
 
+// Target languages offered in the picker: the label is shown in the UI,
+// the BCP-47 code is what actually gets sent to the native side (and from
+// there to the backend as ?targetLanguage=, and to ML Kit as the on-device
+// fallback target). Every code here is supported by all three: the
+// backend (Cloud Translation + LLM layer), and ML Kit Translate. Keep
+// this list in sync with BackendConfig.SUPPORTED_TARGET_LANGUAGES.
 const languages = [
-  'עברית',
-  'English',
-  'Español',
-  'Français',
-  'Deutsch',
-  'Italiano',
-  'Português',
-  'Русский',
-  'العربية',
-  'Türkçe',
-  '中文',
-  '日本語',
-  '한국어',
+  { code: 'he', label: 'עברית' },
+  { code: 'en', label: 'English' },
+  { code: 'es', label: 'Español' },
+  { code: 'fr', label: 'Français' },
+  { code: 'de', label: 'Deutsch' },
+  { code: 'it', label: 'Italiano' },
+  { code: 'pt', label: 'Português' },
+  { code: 'ru', label: 'Русский' },
+  { code: 'ar', label: 'العربية' },
+  { code: 'tr', label: 'Türkçe' },
+  { code: 'zh', label: '中文' },
+  { code: 'ja', label: '日本語' },
+  { code: 'ko', label: '한국어' },
 ]
 
 function App() {
-  const [targetLanguage, setTargetLanguage] = useState('עברית')
+  // BCP-47 code of the selected target language; Hebrew stays the default.
+  const [targetLanguage, setTargetLanguage] = useState('he')
   // Speaker gender for correct Hebrew gender agreement in the backend's
   // LLM translation layer: 'unknown' lets the model infer from context.
   const [speakerGender, setSpeakerGender] = useState('unknown')
@@ -69,7 +76,7 @@ function App() {
 
       setStatusMessage('ממתין לאישור Android לקליטת שמע…')
       await Overlay.start()
-      await Overlay.startAudioCapture({ speakerGender })
+      await Overlay.startAudioCapture({ speakerGender, targetLanguage })
       setIsActive(true)
       setStatusMessage('קליטת השמע פעילה')
     } catch (error) {
@@ -110,8 +117,8 @@ function App() {
             onChange={(event) => setTargetLanguage(event.target.value)}
           >
             {languages.map((language) => (
-              <option key={language} value={language}>
-                {language}
+              <option key={language.code} value={language.code}>
+                {language.label}
               </option>
             ))}
           </select>
@@ -145,7 +152,7 @@ function App() {
             <strong>{statusMessage}</strong>
             <small>
               {isActive
-                ? `עברי לסרטון. כרגע אנחנו בודקים קליטת שמע פנימי; שפת היעד: ${targetLanguage}`
+                ? `עברי לסרטון. כרגע אנחנו בודקים קליטת שמע פנימי; שפת היעד: ${languages.find((language) => language.code === targetLanguage)?.label ?? targetLanguage}`
                 : 'Android יבקש אישור לשיתוף/הקלטת המדיה בכל הפעלת תרגום חדשה'}
             </small>
           </div>

@@ -83,6 +83,11 @@ public class OverlayPlugin extends Plugin {
         // forwarded to the backend as a WebSocket query param. Set before
         // the permission flow so it's in place whenever capture starts.
         BackendConfig.setSpeakerGender(call.getString("speakerGender", "unknown"));
+        // Target language from the UI picker (BCP-47 code, e.g. "he"/"en"),
+        // likewise forwarded to the backend and used by OverlayService's
+        // ML Kit fallback. BackendConfig validates it against its
+        // allowlist and falls back to Hebrew for anything else.
+        BackendConfig.setTargetLanguage(call.getString("targetLanguage", BackendConfig.DEFAULT_TARGET_LANGUAGE));
         if (getPermissionState("microphone") != PermissionState.GRANTED) {
             requestPermissionForAlias("microphone", call, "microphonePermissionCallback");
             return;

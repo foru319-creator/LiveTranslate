@@ -48,7 +48,7 @@ public class OverlayService extends Service {
     // backend already debounces its own partial translations, and this
     // path only runs when the backend couldn't translate — adding another
     // wait here would just stack latency on top of the backend's. The seq
-    // guard in translateToHebrew() still drops stale results.
+    // guard in translateToTargetLanguage() still drops stale results.
     private static final long PARTIAL_TRANSLATE_DEBOUNCE_MS = 0L;
 
     // A lone word is rarely a coherent phrase on its own and translates
@@ -146,7 +146,7 @@ public class OverlayService extends Service {
     // Translation now normally happens server-side (Chirp 3 -> Cloud
     // Translation, see backend/src/translationPipeline.js) — this just
     // displays what the backend already translated. The on-device ML Kit
-    // pipeline below (translateToHebrew/translateWithLanguage) only runs as
+    // pipeline below (translateToTargetLanguage/translateWithLanguage) only runs as
     // a *fallback* when the backend reports translated=false, i.e. Cloud
     // Translation failed for that particular transcript server-side.
     private void handleCloudTranscript(String text, String languageCode, boolean isFinal, boolean translated, long receivedAtElapsedMs, long speechBeginAtMs, long speechEndAtMs) {
@@ -173,7 +173,7 @@ public class OverlayService extends Service {
 
         if (isFinal) {
             cancelPendingPartialTranslate();
-            translateToHebrew(trimmed, resolvedLanguageCode, seq, true);
+            translateToTargetLanguage(trimmed, resolvedLanguageCode, seq, true);
             return;
         }
 
@@ -196,7 +196,7 @@ public class OverlayService extends Service {
             return;
         }
         lastRenderedSeq = seq;
-        translationStatus = "🌐 עברית";
+        translationStatus = targetLanguageStatus();
         showSubtitleMessage(text);
         refreshCapturingStatus();
         if (receivedAtElapsedMs > 0) {
@@ -224,11 +224,11 @@ public class OverlayService extends Service {
             // No source language established for this session/utterance at
             // all yet — wait for a partial/final that actually carries one
             // rather than guessing (ML Kit's text-based fallback only ever
-            // runs for finals, in translateToHebrew()).
+            // runs for finals, in translateToTargetLanguage()).
             Log.d(TAG, "schedulePartialTranslate: no source language known yet, skipping partial seq=" + seq);
             return;
         }
-        pendingPartialTranslate = () -> translateToHebrew(text, resolvedLanguageCode, seq, false);
+        pendingPartialTranslate = () -> translateToTargetLanguage(text, resolvedLanguageCode, seq, false);
         handler.postDelayed(pendingPartialTranslate, PARTIAL_TRANSLATE_DEBOUNCE_MS);
     }
 
@@ -288,10 +288,10 @@ public class OverlayService extends Service {
         return trimmed.split("\\s+").length;
     }
 
-    private void translateToHebrew(String text, String resolvedLanguageCode, long seq, boolean isFinal) {
-        Log.d(TAG, "ENTRY translateToHebrew seq=" + seq + " text=\"" + text + "\" resolvedLanguageCode=" + resolvedLanguageCode + " isFinal=" + isFinal);
+    private void translateToTargetLanguage(String text, String resolvedLanguageCode, long seq, boolean isFinal) {
+        Log.d(TAG, "ENTRY translateToTargetLanguage seq=" + seq + " text=\"" + text + "\" resolvedLanguageCode=" + resolvedLanguageCode + " isFinal=" + isFinal);
         if (subtitleView == null || text == null || text.isEmpty() || languageIdentifier == null) {
-            Log.e(TAG, "EARLY RETURN: translateToHebrew - subtitleView=" + (subtitleView != null)
+            Log.e(TAG, "EARLY RETURN: translateToTargetLanguage - subtitleView=" + (subtitleView != null)
                     + " text=" + text + " languageIdentifier=" + (languageIdentifier != null));
             return;
         }
@@ -299,22 +299,22 @@ public class OverlayService extends Service {
         // is stale (e.g. a debounced partial's translation resolving after
         // the final already rendered) and must not overwrite it.
         if (seq < lastRenderedSeq) {
-            Log.d(TAG, "SKIP: translateToHebrew seq=" + seq + " superseded by lastRenderedSeq=" + lastRenderedSeq);
+            Log.d(TAG, "SKIP: translateToTargetLanguage seq=" + seq + " superseded by lastRenderedSeq=" + lastRenderedSeq);
             return;
         }
         if (text.equals(lastTranslationSourceText)) {
-            Log.d(TAG, "SKIP: translateToHebrew - duplicate of last translated text (\"" + text + "\") seq=" + seq);
+            Log.d(TAG, "SKIP: translateToTargetLanguage - duplicate of last translated text (\"" + text + "\") seq=" + seq);
             lastRenderedSeq = Math.max(lastRenderedSeq, seq);
             return;
         }
         lastTranslationSourceText = text;
 
-        Log.d(TAG, "translateToHebrew: proceeding, seq=" + seq + " text=\"" + text + "\"");
+        Log.d(TAG, "translateToTargetLanguage: proceeding, seq=" + seq + " text=\"" + text + "\"");
 
         String sourceLanguage = resolvedLanguageCode == null ? null : TranslateLanguage.fromLanguageTag(resolvedLanguageCode);
 
         if (sourceLanguage != null) {
-            Log.d(TAG, "translateToHebrew: using source language=" + sourceLanguage + " seq=" + seq);
+            Log.d(TAG, "translateToTargetLanguage: using source language=" + sourceLanguage + " seq=" + seq);
             translateWithLanguage(text, sourceLanguage, seq, isFinal, resolvedLanguageCode);
             return;
         }
@@ -328,7 +328,7 @@ public class OverlayService extends Service {
         // Fallback for a final only: the cloud never supplied a usable
         // language this whole utterance/session — try ML Kit's text-based
         // identification before giving up.
-        Log.d(TAG, "translateToHebrew: no usable cloud language, falling back to ML Kit identifyLanguage seq=" + seq);
+        Log.d(TAG, "translateToTargetLanguage: no usable cloud language, falling back to ML Kit identifyLanguage seq=" + seq);
         if (seq < lastRenderedSeq) return;
         lastRenderedSeq = seq;
         translationStatus = "🌐 מזהה שפה";
@@ -368,31 +368,59 @@ public class OverlayService extends Service {
             return;
         }
 
-        if (TranslateLanguage.HEBREW.equals(sourceLanguage)) {
-            Log.d(TAG, "translateWithLanguage: source already Hebrew, passthrough (no ML Kit translate call) seq=" + seq);
+        // Target language selected in the UI picker (validated against
+        // BackendConfig's allowlist, Hebrew by default). Read fresh on
+        // every transcript so a changed selection applies from the next
+        // capture session without recreating this service.
+        String targetLanguageCode = BackendConfig.getTargetLanguage();
+        String targetLanguage = TranslateLanguage.fromLanguageTag(targetLanguageCode);
+
+        if (targetLanguage == null) {
+            // Defensive: BackendConfig's allowlist only contains languages
+            // ML Kit Translate supports, so this should be unreachable. If
+            // a future picker language ever slips through, show the source
+            // text as-is rather than silently translating into the wrong
+            // language — the backend path normally handles that language
+            // anyway; this fallback only runs when it failed.
+            Log.e(TAG, "translateWithLanguage: ML Kit does not support target language "
+                    + targetLanguageCode + ", showing source text seq=" + seq);
             lastRenderedSeq = seq;
-            translationStatus = "🌐 עברית";
+            translationStatus = "🌐 תרגום מקומי לא זמין לשפה זו";
             showSubtitleMessage(text);
             refreshCapturingStatus();
             logTranslationPair(text, rawLanguageCode, text, isFinal);
             return;
         }
 
-        Translator translator = translators.get(sourceLanguage);
+        if (targetLanguage.equals(sourceLanguage)) {
+            Log.d(TAG, "translateWithLanguage: source already " + targetLanguage
+                    + ", passthrough (no ML Kit translate call) seq=" + seq);
+            lastRenderedSeq = seq;
+            translationStatus = targetLanguageStatus();
+            showSubtitleMessage(text);
+            refreshCapturingStatus();
+            logTranslationPair(text, rawLanguageCode, text, isFinal);
+            return;
+        }
+
+        // Keyed by language pair: the same source language may need a
+        // different Translator if the target selection changed.
+        String translatorKey = sourceLanguage + "->" + targetLanguage;
+        Translator translator = translators.get(translatorKey);
         if (translator == null) {
             TranslatorOptions options = new TranslatorOptions.Builder()
                     .setSourceLanguage(sourceLanguage)
-                    .setTargetLanguage(TranslateLanguage.HEBREW)
+                    .setTargetLanguage(targetLanguage)
                     .build();
             translator = Translation.getClient(options);
-            translators.put(sourceLanguage, translator);
-            Log.d(TAG, "translateWithLanguage: created NEW Translator " + sourceLanguage + "->he seq=" + seq);
+            translators.put(translatorKey, translator);
+            Log.d(TAG, "translateWithLanguage: created NEW Translator " + translatorKey + " seq=" + seq);
         }
 
         final Translator finalTranslator = translator;
         lastRenderedSeq = seq;
         translationStatus = "🌐 מכין תרגום";
-        showSubtitleMessage("מכין תרגום לעברית…");
+        showSubtitleMessage("מכין תרגום…");
         refreshCapturingStatus();
 
         DownloadConditions conditions = new DownloadConditions.Builder().build();
@@ -401,14 +429,14 @@ public class OverlayService extends Service {
                     if (seq < lastRenderedSeq) return;
                     lastRenderedSeq = seq;
                     translationStatus = "🌐 מתרגם";
-                    showSubtitleMessage("מתרגם לעברית…");
+                    showSubtitleMessage("מתרגם…");
                     refreshCapturingStatus();
 
                     finalTranslator.translate(text)
                             .addOnSuccessListener(translatedText -> {
                                 if (seq < lastRenderedSeq) return;
                                 lastRenderedSeq = seq;
-                                translationStatus = "🌐 עברית";
+                                translationStatus = targetLanguageStatus();
                                 showSubtitleMessage(translatedText);
                                 refreshCapturingStatus();
                                 logTranslationPair(text, rawLanguageCode, translatedText, isFinal);
@@ -435,12 +463,39 @@ public class OverlayService extends Service {
     // Diagnostic-only: lets us tell apart, from Logcat alone, whether a bad
     // result came from Chirp 3 (SOURCE_TRANSCRIPT/SOURCE_LANGUAGE already
     // wrong or mixed) or from ML Kit's on-device translation (SOURCE_* look
-    // right but HEBREW_TRANSLATION doesn't).
-    private void logTranslationPair(String sourceText, String sourceLanguage, String hebrewTranslation, boolean isFinal) {
+    // right but TARGET_TRANSLATION doesn't).
+    private void logTranslationPair(String sourceText, String sourceLanguage, String targetTranslation, boolean isFinal) {
         Log.i(TAG, "SOURCE_TRANSCRIPT: " + sourceText
                 + "\nSOURCE_LANGUAGE: " + sourceLanguage
-                + "\nHEBREW_TRANSLATION: " + hebrewTranslation
+                + "\nTARGET_LANGUAGE: " + BackendConfig.getTargetLanguage()
+                + "\nTARGET_TRANSLATION: " + targetTranslation
                 + "\nIS_FINAL: " + isFinal);
+    }
+
+    // Status text naming the selected target language (in its own
+    // language, matching the UI picker labels in src/App.jsx) — replaces
+    // the old hardcoded "🌐 עברית".
+    private static String targetLanguageStatus() {
+        return "🌐 " + targetLanguageDisplayName();
+    }
+
+    private static String targetLanguageDisplayName() {
+        switch (BackendConfig.getTargetLanguage()) {
+            case "en": return "English";
+            case "es": return "Español";
+            case "fr": return "Français";
+            case "de": return "Deutsch";
+            case "it": return "Italiano";
+            case "pt": return "Português";
+            case "ru": return "Русский";
+            case "ar": return "العربية";
+            case "tr": return "Türkçe";
+            case "zh": return "中文";
+            case "ja": return "日本語";
+            case "ko": return "한국어";
+            case "he":
+            default: return "עברית";
+        }
     }
 
     private String normalizeLanguageTag(String language) {

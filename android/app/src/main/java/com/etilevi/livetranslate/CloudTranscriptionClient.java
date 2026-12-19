@@ -195,7 +195,7 @@ public class CloudTranscriptionClient {
         if (!active) return;
 
         Request request = new Request.Builder()
-                .url(BackendConfig.transcriptionWebSocketUrl(BackendConfig.TARGET_LANGUAGE, BackendConfig.getSpeakerGender()))
+                .url(BackendConfig.transcriptionWebSocketUrl())
                 .addHeader("Authorization", "Bearer " + idToken)
                 .build();
 
